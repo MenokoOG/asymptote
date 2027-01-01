@@ -371,14 +371,22 @@ def main(argv: list | None = None) -> int:
 
     argv = list(sys.argv[1:] if argv is None else argv)
     as_json = "--json" in argv
-    argv = [a for a in argv if a != "--json"]
+    prompts = "--prompts" in argv
+    argv = [a for a in argv if a not in ("--json", "--prompts")]
     if not argv:
-        print("Usage: python asymptote.py <file_or_dir> [--json]")
+        print("Usage: python asymptote.py <file_or_dir> [--json] [--prompts]")
         return 1
     target = argv[0]
     if not os.path.exists(target):
         print(f"Path not found: {target}")
         return 1
+    if prompts:
+        import prompt_complexity
+
+        found = prompt_complexity.scan_prompts(target)
+        render = prompt_complexity.to_json if as_json else prompt_complexity.format_text
+        print(render(found))
+        return 0
     results = analyze_path(target)
     if as_json:
         payload = {p: [r.as_dict() for r in rs] for p, rs in results.items()}

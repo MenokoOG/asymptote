@@ -1,0 +1,4 @@
+Summarize the document below in three short bullet points.
+
+Document:
+{{ document }}

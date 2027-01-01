@@ -7,7 +7,8 @@ contract is identical. This guide covers a local (stdio) server for a
 workstation and a cloud (HTTP) server for a shared endpoint.
 
 MCP is model-agnostic. If your runtime speaks MCP (or you bridge to it), your
-model gets one new tool: `analyze_complexity(code | path)`.
+model gets two new tools: `analyze_complexity(code | path)` for Python code, and
+`analyze_prompt_complexity(path)` for prompts (see section 4).
 
 **Two ways to consume it:**
 - **A: Frontier / hosted** (Claude Desktop, or an Anthropic/OpenAI
@@ -149,13 +150,40 @@ Render, Railway, or a k8s cluster. Point your MCP client's remote-server URL at
 
 ---
 
+## 4. Prompt Big O tool
+
+The server also exposes `analyze_prompt_complexity(path)`. It estimates how the
+token count and the model-call count of each prompt grow with its inputs. Give
+it a prompt file or a folder. It reads `.prompt`, `.md`, `.txt`, `.yaml`, `.yml`
+and `.json` files, plus prompt strings in Python source. The definition, the
+detection rules and the limits are in
+[Prompt Big O](../README.md#prompt-big-o) in the main README.
+
+Each prompt in the result carries `variables`, `tokens`, `calls`, `total_tokens`,
+`justification`, `confidence`, `evidence` and `unknowns`. Token counts are
+estimates, not tokenizer output. The same `path=` caveat as above applies: the
+server reads files from its own disk.
+
+Without MCP, the engine is a plain Python function. Advertise
+`ASYMPTOTE_PROMPT_TOOL` (from `agent_tool.py`) to your model, and run the call
+with `run_prompt_tool`:
+
+```python
+from agent_tool import ASYMPTOTE_PROMPT_TOOL, run_prompt_tool   # repo root on sys.path
+
+result = run_prompt_tool(path="/absolute/path/to/prompts")
+# {"ok": True, "summary": {...}, "token_method": "...", "prompts": [...], "errors": [...], "disclaimer": "..."}
+```
+
+---
+
 ## Contract summary
 
-| | |
-|---|---|
-| Tool name | `analyze_complexity` |
-| Args | `code` (string) **or** `path` (string), exactly one |
-| Returns | `{ ok, summary, results, disclaimer }` |
-| Deps | engine: none · server: `mcp` |
+| | Code | Prompts |
+|---|---|---|
+| Tool name | `analyze_complexity` | `analyze_prompt_complexity` |
+| Args | `code` (string) **or** `path` (string), exactly one | `path` (string), a prompt file or a folder |
+| Returns | `{ ok, summary, results, disclaimer }` | `{ ok, summary, token_method, prompts, errors, disclaimer }` |
+| Deps | engine: none · server: `mcp` | engine: none · server: `mcp` |
 
 *LAHA: Love All Humans Always.*

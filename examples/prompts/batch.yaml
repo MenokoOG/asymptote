@@ -1,0 +1,7 @@
+name: batch_classify
+template: |
+  Label each support ticket below as billing, bug or other.
+  {% for item in items %}
+  Ticket: {{ item }}
+  {% endfor %}
+  Return one label per ticket.
