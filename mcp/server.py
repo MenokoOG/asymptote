@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import os
 import sys
+from typing import Literal
 
 # Make the engine importable whether run from here or installed elsewhere.
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
@@ -24,6 +25,9 @@ from mcp.server.fastmcp import FastMCP  # type: ignore[attr-defined]
 from agent_tool import run_prompt_tool, run_tool
 
 mcp = FastMCP("asymptote")
+
+Transport = Literal["stdio", "sse", "streamable-http"]
+TRANSPORTS: tuple[Transport, ...] = ("stdio", "sse", "streamable-http")
 
 
 @mcp.tool()
@@ -53,10 +57,17 @@ def analyze_prompt_complexity(path: str) -> dict:
     return run_prompt_tool(path=path)
 
 
+def _transport() -> Transport:
+    """stdio for local clients; streamable-http / sse for cloud deployment."""
+    chosen = os.environ.get("ASYMPTOTE_TRANSPORT", "stdio")
+    for transport in TRANSPORTS:
+        if transport == chosen:
+            return transport
+    raise SystemExit(f"ASYMPTOTE_TRANSPORT must be one of {', '.join(TRANSPORTS)}, not {chosen!r}")
+
+
 def main() -> None:
-    transport = os.environ.get("ASYMPTOTE_TRANSPORT", "stdio")
-    # stdio for local clients; streamable-http / sse for cloud deployment.
-    mcp.run(transport=transport)
+    mcp.run(transport=_transport())
 
 
 if __name__ == "__main__":
