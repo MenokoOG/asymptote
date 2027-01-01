@@ -21,7 +21,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from mcp.server.fastmcp import FastMCP  # type: ignore[attr-defined]
 
-from agent_tool import run_tool
+from agent_tool import run_prompt_tool, run_tool
 
 mcp = FastMCP("asymptote")
 
@@ -38,6 +38,19 @@ def analyze_complexity(code: str | None = None, path: str | None = None) -> dict
     unknowns. This is a static heuristic, not a proof.
     """
     return run_tool(code=code, path=path)
+
+
+@mcp.tool()
+def analyze_prompt_complexity(path: str) -> dict:
+    """Estimate how the cost of prompts grows with their inputs (Big-O).
+
+    Give an absolute path to a prompt file or a directory on the server.
+    Prompt files (.prompt, .md, .txt, .yaml, .yml, .json) and prompt strings
+    in Python source are read. For each prompt, returns the input variables,
+    token growth, model-call growth and total token growth. Token counts are
+    estimates, not tokenizer output. This is a static heuristic, not a proof.
+    """
+    return run_prompt_tool(path=path)
 
 
 def main() -> None:
