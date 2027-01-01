@@ -25,8 +25,8 @@ This is a heuristic. It does not see output length, conversation history,
 context truncation, prompts built piece by piece at run time, calls made from
 other modules, ``map()``-style iteration, or which Python code loads a template
 file. YAML is read line by line (no YAML parser in the standard library), so
-multi-line quoted or plain scalars are only partly read. ``$name`` or
-``{name}`` in ordinary documentation can be mistaken for a placeholder.
+multi-line quoted or plain scalars are only partly read. Text that grows inside
+a loop and is sent again on every pass is flagged as an unknown, not modeled.
 """
 from __future__ import annotations
 
@@ -42,23 +42,37 @@ TOKEN_METHOD = "estimate: ceil(characters / 4) for fixed text; not a model token
 
 TEMPLATE_EXTENSIONS = (".prompt", ".md", ".txt", ".yaml", ".yml", ".json")
 SKIP_DIRS = {
-    ".git", ".venv", "venv", "env", ".env", "__pycache__", "node_modules",
+    ".git", ".venv", "venv", ".env", "__pycache__", "node_modules",
     "site-packages", ".tox", ".pytest_cache", ".mypy_cache", ".ruff_cache",
 }
 _PROMPT_KEYS = {"prompt", "template", "system", "user", "content", "instructions", "messages"}
+_PROMPT_DIRS = {"prompt", "prompts", "prompt_templates", "prompt-templates"}
+_PROJECT_DOCS = {"readme", "changelog", "license", "contributing", "security"}
+# Names that mean a model call on their own.
 _MODEL_CALLS = {
-    "create", "generate", "generate_content", "invoke", "ainvoke", "complete",
-    "acomplete", "completion", "acompletion", "chat", "predict", "call",
-    "ask", "run_prompt", "send_message",
+    "generate", "generate_content", "ainvoke", "acomplete", "completion",
+    "acompletion", "chat", "ask", "run_prompt", "llm",
 }
+# Names other libraries use too (subprocess.call, db.create). These count only
+# when the object they are called on looks like a model client.
+_SHARED_CALLS = {"create", "call", "invoke", "complete", "predict", "send", "send_message", "stream"}
+_CLIENT_WORDS = {
+    "client", "openai", "anthropic", "claude", "gpt", "gemini", "bedrock", "ollama",
+    "llm", "model", "chat", "messages", "completions", "responses", "chain", "agent",
+    "assistant", "ai",
+}
+_MODEL_VERBS = {"call", "ask", "run", "query", "invoke", "prompt"}
+# Calls that keep the size of what they wrap, so the wrapped name is the input.
+_WRAPPERS = {"str", "repr", "list", "tuple", "set", "sorted", "reversed", "enumerate", "zip", "dumps"}
+_VIEWS = {"items", "values", "keys", "strip", "lower", "upper", "copy"}
 _MAX_BYTES = 1_000_000
 
-_JINJA = re.compile(r"\{#.*?#\}|\{%-?\s*(.*?)\s*-?%\}|\{\{-?\s*(.*?)\s*-?\}\}", re.S)
+_JINJA = re.compile(r"\{#.*?#\}|\{%-?\s*(.*?)\s*-?%\}|\{\{-?\s*(.*?)\s*-?\}\}", re.DOTALL)
 _BRACE = re.compile(
     r"(?<![{$])\{([A-Za-z_]\w*)(?:\.\w+|\[[^\]{}]*\])*(?:![rsa])?(?::[^{}\s\"']*)?\}(?!\})"
 )
 _DOLLAR = re.compile(r"(?<!\$)\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))")
-_FOR = re.compile(r"for\s+([\w\s,()]+?)\s+in\s+(.+)", re.S)
+_FOR = re.compile(r"for\s+([\w\s,()]+?)\s+in\s+(.+)", re.DOTALL)
 
 # A monomial is a sorted tuple of symbols; () is the constant term.
 Terms = dict[tuple[str, ...], int]
@@ -82,6 +96,14 @@ class PromptReport:
 
     def as_dict(self) -> dict:
         return asdict(self)
+
+
+@dataclass
+class PromptScan:
+    """Prompts found, plus the files that could not be read."""
+
+    prompts: list[PromptReport] = field(default_factory=list)
+    errors: list[dict[str, str]] = field(default_factory=list)
 
 
 # ---------------------------------------------------------------- algebra
@@ -161,7 +183,7 @@ def _parse_template(text: str, format_only: bool) -> tuple[list, list[str]]:
             if name and name != "loop":
                 parts.append(("var", name))
             if "|" in expression or "(" in expression:
-                unknowns.append(f"filter or call in '{expression}' may change the inserted size")
+                unknowns.append(f"filter or call on '{name or 'a literal'}' may change the inserted size")
         elif tag:
             loop = _FOR.match(tag)
             word = tag.split()[0]
@@ -182,8 +204,11 @@ def _parse_template(text: str, format_only: bool) -> tuple[list, list[str]]:
     return parts, list(dict.fromkeys(unknowns))
 
 
-def _token_report(report: PromptReport, parts: list) -> Terms:
-    """Fill variables, tokens and justification from parsed parts."""
+def _token_report(report: PromptReport, parts: list) -> tuple[Terms, list[str]]:
+    """Fill variables, tokens and justification from parsed parts.
+
+    Also return the collections that the prompt loops over or joins.
+    """
     # Pass 1: find which names are outer inputs, to decide on symbol suffixes.
     bound: list[set[str]] = []
     scalars: list[str] = []
@@ -242,7 +267,7 @@ def _token_report(report: PromptReport, parts: list) -> Terms:
                 if name and name.isdigit():
                     new_times = times * int(name)
                 else:
-                    report.unknowns.append(f"loop over '{source}' assumed to have a fixed size")
+                    report.unknowns.append("loop over a literal assumed to have a fixed size")
             elif name in local:
                 # Loop over part of an outer item: a further, unnamed dimension.
                 new_mono = mono + (f"j_{name}",)
@@ -266,7 +291,7 @@ def _token_report(report: PromptReport, parts: list) -> Terms:
     report.tokens = _label(terms)
     report.justification.append(f"tokens per render = {_sum_text(terms)} (fixed text is estimated)")
     report.justification.append(f"drop constant factors and dominated terms -> {report.tokens}")
-    return terms
+    return terms, collections
 
 
 def _finish(report: PromptReport, tokens: Terms, calls: Terms) -> PromptReport:
@@ -287,7 +312,7 @@ def _template_report(text: str, path: str, line: int, location: str) -> PromptRe
     report = PromptReport(file=path, line=line, location=location)
     parts, unknowns = _parse_template(text, format_only=False)
     report.unknowns.extend(unknowns)
-    tokens = _token_report(report, parts)
+    tokens, _ = _token_report(report, parts)
     report.evidence.append("template file: one model call per render is assumed")
     return _finish(report, tokens, {(): 1})
 
@@ -296,10 +321,23 @@ def _has_placeholder(text: str) -> bool:
     return any(p[0] != "text" for p in _parse_template(text, format_only=False)[0])
 
 
-def _looks_like_prompt(key: str, value: str) -> bool:
-    if _has_placeholder(value):
-        return True
-    return key.lower() in _PROMPT_KEYS and " " in value.strip()
+def _is_prompt_path(relative: str) -> bool:
+    """True when the file name says prompt, or a folder is a prompt folder.
+
+    README, CHANGELOG and similar project documents never count.
+    """
+    *folders, name = re.split(r"[\\/]", relative.lower())
+    if os.path.splitext(name)[0] in _PROJECT_DOCS:
+        return False
+    return "prompt" in name or any(f in _PROMPT_DIRS for f in folders)
+
+
+def _looks_like_prompt(key: str, value: str, prompt_path: bool) -> bool:
+    """A placeholder alone is not enough: CI and config files use them too."""
+    key = key.lower()
+    if key in _PROMPT_KEYS or "prompt" in key:
+        return " " in value.strip()
+    return prompt_path and _has_placeholder(value)
 
 
 # ---------------------------------------------------------------- YAML / JSON
@@ -358,28 +396,28 @@ def _json_strings(node: object, where: str = "", key: str = ""):
 
 def _analyze_template_file(path: str, source: str, relative: str) -> list[PromptReport]:
     extension = os.path.splitext(path)[1].lower()
+    prompt_path = _is_prompt_path(relative)
     if extension in {".yaml", ".yml"}:
         return [
             _template_report(value, path, line, f"key '{key}'")
             for line, key, value in _yaml_scalars(source)
-            if _looks_like_prompt(key, value)
+            if _looks_like_prompt(key, value, prompt_path)
         ]
     if extension == ".json":
         try:
             data = json.loads(source)
         except (ValueError, RecursionError):
-            if not re.search(r"prompt|template", source, re.I):
-                return []
-            return [PromptReport(file=path, line=1, location="<parse-error>", confidence=0.0,
-                                 unknowns=["could not parse JSON"])]
+            if not prompt_path:
+                return []  # many tools allow comments in their JSON config
+            raise
         reports = []
         for where, key, value in _json_strings(data):
-            if _looks_like_prompt(key, value):
+            if _looks_like_prompt(key, value, prompt_path):
                 offset = source.find(json.dumps(value))
                 line = source.count("\n", 0, offset) + 1 if offset >= 0 else 1
                 reports.append(_template_report(value, path, line, where or "<root>"))
         return reports
-    if extension != ".prompt" and "prompt" not in relative.lower() and not _has_placeholder(source):
+    if extension != ".prompt" and not prompt_path:
         return []
     return [_template_report(source, path, 1, "whole file")]
 
@@ -400,9 +438,40 @@ def _name_of(node: ast.AST) -> str:
     return ""
 
 
+def _input_name(node: ast.AST | None) -> str:
+    """A short name for an input. Never includes a literal, which may be a secret."""
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, (ast.Attribute, ast.Subscript)):
+        root = _input_name(node.value)
+        return node.attr if root == "self" and isinstance(node, ast.Attribute) else root
+    if isinstance(node, ast.Call):
+        name = _name_of(node.func)
+        if name in _WRAPPERS and node.args:
+            return _input_name(node.args[0])
+        if name in _VIEWS and isinstance(node.func, ast.Attribute):
+            return _input_name(node.func.value)
+        return name or "value"
+    if isinstance(node, (ast.BinOp, ast.BoolOp, ast.IfExp, ast.Await, ast.Starred)):
+        for child in ast.iter_child_nodes(node):
+            found = _input_name(child)
+            if found != "value":
+                return found
+    return "value"
+
+
 def _is_model_call(node: ast.Call) -> bool:
     name = _name_of(node.func).lower()
-    return name in _MODEL_CALLS or "llm" in name or "model" in name
+    words = set(name.split("_"))
+    if name in _MODEL_CALLS or "llm" in words or ("model" in words and words & _MODEL_VERBS):
+        return True
+    if name not in _SHARED_CALLS or not isinstance(node.func, ast.Attribute):
+        return False
+    owner = " ".join(
+        n.id if isinstance(n, ast.Name) else n.attr
+        for n in ast.walk(node.func.value) if isinstance(n, (ast.Name, ast.Attribute))
+    )
+    return not _CLIENT_WORDS.isdisjoint(re.split(r"[\s_]+", owner.lower()))
 
 
 class _Module:
@@ -410,9 +479,9 @@ class _Module:
         self.nodes = list(ast.walk(tree))
         self.parents = {c: p for p in self.nodes for c in ast.iter_child_nodes(p)}
         self.symbols: dict[str, str] = {}
-        self.has_model_call = any(
-            isinstance(n, ast.Call) and _is_model_call(n) for n in self.nodes
-        )
+        self.calls = [n for n in self.nodes if isinstance(n, ast.Call)]
+        self.model_calls = [c for c in self.calls if _is_model_call(c)]
+        self.assigns = [n for n in self.nodes if isinstance(n, (ast.Assign, ast.AnnAssign))]
 
     def ancestors(self, node: ast.AST):
         while node in self.parents:
@@ -448,12 +517,12 @@ class _Module:
                 last = source.args[min(1, len(source.args) - 1)]
                 if isinstance(last, ast.Call) and last.args:
                     last = last.args[0]
-                name = _name_of(last) or ast.unparse(last)
-                if re.search(r"retr|attempt|tries", name, re.I):
+                name = _input_name(last)
+                if re.search(r"retr|attempt|tries", name, re.IGNORECASE):
                     return "r", 1
                 return self.symbol("k", name), 1
             return self.loop_factor(source.args[0], report)
-        return self.symbol("k", _name_of(source) or ast.unparse(source)), 1
+        return self.symbol("k", _input_name(source)), 1
 
     def multiplier(self, node: ast.AST, report: PromptReport, seen: frozenset) -> Terms:
         """How many times ``node`` runs, as Terms."""
@@ -469,13 +538,13 @@ class _Module:
             if symbol:
                 mono.append(symbol)
             report.evidence.append(
-                f"{kind} x{count if not symbol else symbol} at line {getattr(node, 'lineno', 0)}"
+                f"{kind} repeats line {getattr(node, 'lineno', 0)} {symbol or count} times"
             )
 
         for parent in self.ancestors(node):
             if isinstance(parent, (ast.For, ast.AsyncFor)) and child in parent.body:
                 apply(parent.iter, "for loop")
-            elif isinstance(parent, ast.While) and child is not parent.orelse:
+            elif isinstance(parent, ast.While) and child not in parent.orelse:
                 apply(None, "while loop")
             elif isinstance(parent, _COMPREHENSIONS):
                 generators = parent.generators
@@ -491,16 +560,14 @@ class _Module:
         if function is None or function in seen:
             return base
 
-        if any(re.search(r"retry|backoff", ast.unparse(d), re.I) for d in function.decorator_list):
+        if any(re.search(r"retry|backoff", ast.unparse(d), re.IGNORECASE) for d in function.decorator_list):
             mono.append("r")
             report.evidence.append(f"retry decorator on {function.name}()")
             report.unknowns.append("retry limit taken as r")
 
         own: list[ast.Call] = []
         outside: list[ast.Call] = []
-        for call in self.nodes:
-            if not isinstance(call, ast.Call):
-                continue
+        for call in self.calls:
             func = call.func
             is_self = (isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name)
                        and func.value.id == "self")
@@ -545,10 +612,8 @@ def _python_parts(node: ast.expr) -> list | None:
 def _value_part(node: ast.expr) -> tuple:
     if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
             and node.func.attr == "join" and node.args):
-        return ("join", _name_of(node.args[0]) or ast.unparse(node.args[0]))
-    while isinstance(node, (ast.Attribute, ast.Subscript)):
-        node = node.value
-    return ("var", node.id if isinstance(node, ast.Name) else ast.unparse(node))
+        return ("join", _input_name(node.args[0]))
+    return ("var", _input_name(node))
 
 
 def _binding_name(module: _Module, node: ast.AST) -> str:
@@ -570,6 +635,59 @@ def _binding_name(module: _Module, node: ast.AST) -> str:
     return ""
 
 
+def _names_in(node: ast.AST) -> set[str]:
+    return {n.id for n in ast.walk(node) if isinstance(n, ast.Name)}
+
+
+def _growing_inputs(module: _Module, call: ast.Call) -> list[str]:
+    """Inputs of a model call that get longer on each pass of a loop around it.
+
+    This is the chat-history pattern: each call sends everything so far, so the
+    total grows with the square of the number of passes.
+    """
+    scope = module.scope(call)
+    sent = set().union(*(_names_in(a) for a in [*call.args, *(k.value for k in call.keywords)]), set())
+    local = [a for a in module.assigns if a.value is not None and module.scope(a) is scope]
+    grew = True
+    while grew:  # follow prompt = "..." + history back to history
+        grew = False
+        for assign in local:
+            targets = assign.targets if isinstance(assign, ast.Assign) else [assign.target]
+            value = assign.value.value if isinstance(assign.value, ast.Await) else assign.value
+            if isinstance(value, ast.Call) and _is_model_call(value):
+                continue
+            if value is not None and any(isinstance(t, ast.Name) and t.id in sent for t in targets):
+                new = _names_in(value) - sent
+                sent |= new
+                grew = grew or bool(new)
+    found: list[str] = []
+    for loop in module.ancestors(call):
+        if loop is scope:
+            break
+        if not isinstance(loop, (ast.For, ast.AsyncFor, ast.While)):
+            continue
+        added: set[str] = set()
+        reset: set[str] = set()
+        for node in (n for statement in loop.body for n in ast.walk(statement)):
+            if isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name):
+                if isinstance(node.op, ast.Add) and not (
+                    isinstance(node.value, ast.Constant) and not isinstance(node.value.value, str)
+                ):
+                    added.add(node.target.id)
+            elif isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name):
+                name = node.targets[0].id
+                if isinstance(node.value, ast.BinOp) and name in _names_in(node.value):
+                    added.add(name)
+                elif name not in _names_in(node.value):
+                    reset.add(name)
+            elif (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                  and node.func.attr in {"append", "extend", "insert"}
+                  and isinstance(node.func.value, ast.Name)):
+                added.add(node.func.value.id)
+        found += sorted((added - reset) & sent)
+    return list(dict.fromkeys(found))
+
+
 def _find_uses(module: _Module, prompt: ast.AST) -> tuple[list[ast.Call], list[str]]:
     """Model calls that receive the prompt, and unknowns about how it is built."""
     names: set[tuple[ast.AST | None, str]] = set()
@@ -587,33 +705,32 @@ def _find_uses(module: _Module, prompt: ast.AST) -> tuple[list[ast.Call], list[s
     changed = True
     while changed:
         changed = False
-        for node in module.nodes:
-            if not isinstance(node, (ast.Assign, ast.AnnAssign)) or node.value is None:
+        for assign in module.assigns:
+            if assign.value is None:
                 continue
-            value = node.value.value if isinstance(node.value, ast.Await) else node.value
+            value = assign.value.value if isinstance(assign.value, ast.Await) else assign.value
             if isinstance(value, ast.Call) and _is_model_call(value):
                 continue  # the result is model output, not the prompt
-            scope = module.scope(node)
+            scope = module.scope(assign)
             if not carries(value, scope):
                 continue
-            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            targets = assign.targets if isinstance(assign, ast.Assign) else [assign.target]
             for target in targets:
                 if isinstance(target, ast.Name) and (scope, target.id) not in names:
                     names.add((scope, target.id))
                     changed = True
 
-    calls = []
     for node in module.nodes:
-        scope = module.scope(node)
-        if isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name):
-            if (scope, node.target.id) in names or (None, node.target.id) in names:
-                unknowns.append("prompt is extended after creation; that growth is not counted")
-        if not isinstance(node, ast.Call) or not _is_model_call(node):
-            continue
-        arguments = [*node.args, *(k.value for k in node.keywords)]
+        if (isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name)
+                and {(module.scope(node), node.target.id), (None, node.target.id)} & names):
+            unknowns.append("prompt is extended after creation; that growth is not counted")
+    calls = []
+    for call in module.model_calls:
+        scope = module.scope(call)
+        arguments = [*call.args, *(k.value for k in call.keywords)]
         if any(carries(argument, scope) for argument in arguments):
-            calls.append(node)
-            parent = module.parents.get(node)
+            calls.append(call)
+            parent = module.parents.get(call)
             if isinstance(parent, ast.Await):
                 parent = module.parents.get(parent)
             if isinstance(parent, ast.Assign):
@@ -641,29 +758,29 @@ def _analyze_python(path: str, source: str) -> list[PromptReport]:
         binding = _binding_name(module, node)
         calls: list[ast.Call] = []
         unknowns: list[str] = []
-        if module.has_model_call and " " in text.strip():
+        if module.model_calls and " " in text.strip():
             calls, unknowns = _find_uses(module, node)
-        named = (binding.lower() in _PROMPT_KEYS
-                 or re.search(r"prompt|template", binding, re.I) is not None)
+        # Names such as "content" or "user" are common, so they need a model call nearby.
+        named = (binding.isidentifier() and "prompt" in binding.lower()) or (
+            bool(module.model_calls)
+            and (binding.lower() in _PROMPT_KEYS or "template" in binding.lower()))
         is_format = (isinstance(module.parents.get(node), ast.Attribute)
                      and getattr(module.parents[node], "attr", "") == "format") or any(
             isinstance(n, ast.Attribute) and n.attr == "format"
             and _name_of(n.value) == binding and binding for n in module.nodes)
-        templated = False
         if isinstance(node, ast.Constant):
             parts, template_unknowns = _parse_template(text, bool(is_format))
             unknowns += template_unknowns
-            templated = any(p[0] != "text" for p in parts) and len(text.split()) >= 3
-        if not (named and " " in text.strip() or calls and len(text.split()) >= 2 or templated):
+        if not (named and " " in text.strip()) and not (calls and len(text.split()) >= 2):
             continue
         consumed.update(ast.walk(node))
         report = PromptReport(file=path, line=node.lineno,  # type: ignore[attr-defined]
                               location=binding or "string literal")
         report.unknowns.extend(unknowns)
-        token_terms = _token_report(report, parts)
-        # A call loop over a different collection must not reuse a token symbol.
-        inserted = list(dict.fromkeys(p[1] for p in parts if p[0] == "join"))
-        module.symbols = {c: "k" if len(inserted) == 1 else f"k_{c}" for c in inserted}
+        token_terms, used = _token_report(report, parts)
+        # One symbol table per prompt: a call loop over a different collection
+        # must not reuse a symbol that the template already uses.
+        module.symbols = {c: "k" if len(used) == 1 else f"k_{c}" for c in used}
         call_terms: Terms = {}
         for call in calls:
             for mono, count in module.multiplier(call, report, frozenset()).items():
@@ -673,55 +790,74 @@ def _analyze_python(path: str, source: str) -> list[PromptReport]:
             report.unknowns.append("no model call found that takes this prompt; one call assumed")
         else:
             report.evidence.append(f"{len(calls)} model call site(s) take this prompt")
-        reports.append(_finish(report, token_terms, call_terms))
+        growing = list(dict.fromkeys(g for call in calls for g in _growing_inputs(module, call)))
+        for name in growing:
+            report.unknowns.append(
+                f"'{name}' grows on each pass of the loop and is sent again every time, so total "
+                "tokens can grow with the square of the loop count; the estimate does not include this")
+        _finish(report, token_terms, call_terms)
+        if growing:
+            report.confidence = min(report.confidence, 0.5)
+        reports.append(report)
     return sorted(reports, key=lambda r: r.line)
 
 
 # ---------------------------------------------------------------- entry points
 
-def _analyze_one(path: str, relative: str) -> list[PromptReport]:
+def _analyze_one(path: str, relative: str, scan: PromptScan) -> None:
+    """Add one file's prompts to the scan. A bad file is recorded, never fatal."""
     extension = os.path.splitext(path)[1].lower()
     if extension != ".py" and extension not in TEMPLATE_EXTENSIONS:
-        return []
+        return
     try:
         if os.path.getsize(path) > _MAX_BYTES:
-            return []
-        with open(path, "r", encoding="utf-8-sig") as handle:
+            return
+        with open(path, encoding="utf-8-sig") as handle:
             source = handle.read()
         if extension == ".py":
-            return _analyze_python(path, source)
-        return _analyze_template_file(path, source, relative)
-    except (OSError, SyntaxError, ValueError, RecursionError) as exc:
-        return [PromptReport(file=path, line=0, location="<parse-error>", confidence=0.0,
-                             unknowns=[f"could not analyze: {exc}"])]
+            scan.prompts.extend(_analyze_python(path, source))
+        else:
+            scan.prompts.extend(_analyze_template_file(path, source, relative))
+    except Exception as exc:  # noqa: BLE001 - one odd file must not stop the scan
+        scan.errors.append({"file": path, "error": f"{type(exc).__name__}: {exc}"})
 
 
-def analyze_prompts(target: str) -> list[PromptReport]:
+def scan_prompts(target: str) -> PromptScan:
     """Find and estimate every prompt in a file or directory tree."""
+    scan = PromptScan()
     if os.path.isfile(target):
-        return _analyze_one(target, os.path.basename(target))
-    reports: list[PromptReport] = []
-    folder = os.path.basename(os.path.abspath(target))
+        # A file named directly is taken at its word, whatever it is called.
+        _analyze_one(target, os.path.join("prompts", "prompt"), scan)
+        return scan
+    # The target's own name counts only when it is exactly a prompt folder, so
+    # a project called "prompt-engineering" does not turn every document into one.
+    own = os.path.basename(os.path.abspath(target))
+    prefix = own if own.lower() in _PROMPT_DIRS else ""
     for root, dirs, files in os.walk(target):
         dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS
                          and not os.path.isfile(os.path.join(root, d, "pyvenv.cfg")))
         for name in sorted(files):
             path = os.path.join(root, name)
-            relative = os.path.join(folder, os.path.relpath(path, target))
-            reports.extend(_analyze_one(path, relative))
-    return reports
+            _analyze_one(path, os.path.join(prefix, os.path.relpath(path, target)), scan)
+    return scan
 
 
-def to_json(reports: list[PromptReport]) -> str:
+def analyze_prompts(target: str) -> list[PromptReport]:
+    """The prompts only. Use scan_prompts() to see unreadable files as well."""
+    return scan_prompts(target).prompts
+
+
+def to_json(scan: PromptScan) -> str:
     return json.dumps(
-        {"token_method": TOKEN_METHOD, "prompts": [r.as_dict() for r in reports]}, indent=2
+        {"token_method": TOKEN_METHOD, "prompts": [r.as_dict() for r in scan.prompts],
+         "errors": scan.errors}, indent=2
     )
 
 
-def format_text(reports: list[PromptReport]) -> str:
+def format_text(scan: PromptScan) -> str:
     lines = ["", "=" * 78, "  ASYMPTOTE - PROMPT COMPLEXITY REPORT", "=" * 78,
-             f"Token counts are estimates. {TOKEN_METHOD}."]
-    for r in reports:
+             f"Token counts are estimates: {TOKEN_METHOD.removeprefix('estimate: ')}."]
+    for r in scan.prompts:
         flag = "~" if r.confidence < 0.6 else " "
         lines.append(f"\n{flag}{r.file}:{r.line} ({r.location})")
         lines.append(f"    variables   : {', '.join(r.variables) or '(none)'}")
@@ -731,6 +867,7 @@ def format_text(reports: list[PromptReport]) -> str:
         lines.extend(f"    evidence: {e}" for e in r.evidence)
         lines.extend(f"    unknown : {u}" for u in r.unknowns)
     lines.append("\n" + "-" * 78)
-    lines.append(f"Found {len(reports)} prompt(s). '~' marks low-confidence estimates.")
+    lines.append(f"Found {len(scan.prompts)} prompt(s). '~' marks low-confidence estimates.")
+    lines.extend(f"Could not read {e['file']}: {e['error']}" for e in scan.errors)
     lines.append("=" * 78)
     return "\n".join(lines)

@@ -123,20 +123,26 @@ Asymptote walks the folder you give it and reads these file types:
 | Type | What counts as a prompt |
 |---|---|
 | `.prompt` | The whole file is one template. |
-| `.md`, `.txt` | Only when the file name or folder contains `prompt`, or the file has a placeholder. |
-| `.yaml`, `.yml` | Values with a space under prompt-like keys (`prompt`, `template`, `system`, `user`, `content`, `instructions`, `messages`), or any value with a placeholder. |
+| `.md`, `.txt` | The whole file, when its name contains `prompt` or it sits in a folder named `prompt`, `prompts` or `prompt_templates`. README, CHANGELOG, LICENSE, CONTRIBUTING and SECURITY files never count. |
+| `.yaml`, `.yml` | Values with a space under prompt-like keys (`prompt`, `template`, `system`, `user`, `content`, `instructions`, `messages`). In a prompt file or folder, any value with a placeholder as well. |
 | `.json` | The same rules as YAML, applied to strings. |
-| `.py` | String literals, f-strings and `+` concatenations that are bound to a prompt-like name, passed to a model call, or contain template syntax. |
+| `.py` | String literals, f-strings and `+` concatenations that are passed to a model call or bound to a name containing `prompt`. Common names such as `content` or `template` count only when the file also makes a model call. |
 
 Recognized placeholders are Jinja-style `{{ name }}` and `{% for x in xs %}`,
 Python `{name}`, and `$name` or `${name}`.
 
-A model call is a call whose name is one of `create`, `generate`,
-`generate_content`, `invoke`, `ainvoke`, `complete`, `acomplete`, `completion`,
-`acompletion`, `chat`, `predict`, `call`, `ask`, `run_prompt` or `send_message`,
-or whose name contains `llm` or `model`.
+A file you name directly is always read as a prompt file, whatever it is called.
 
-Asymptote skips `.git`, `.venv`, `venv`, `env`, `__pycache__`, `node_modules`,
+A model call is a call to `generate`, `generate_content`, `ainvoke`, `acomplete`,
+`completion`, `acompletion`, `chat`, `ask`, `run_prompt` or `llm`, or to a name such as
+`call_model`. Names that other libraries share, such as `create`, `call`, `invoke` and
+`send`, count only on something that looks like a model client, for example
+`client.messages.create`. `subprocess.call` does not count.
+
+Files that cannot be read are listed as errors, not as prompts. Literal values from
+your code are never printed, because they may be secrets.
+
+Asymptote skips `.git`, `.venv`, `venv`, `__pycache__`, `node_modules`,
 `site-packages`, cache folders, and any folder that contains `pyvenv.cfg`. It
 also skips files larger than 1 MB.
 
@@ -156,8 +162,8 @@ template: |
 
 The counts below are written out before any constant is dropped.
 
-1. Fixed text outside the loop is 58 characters before the loop and 29 after
-   it, so 58 + 29 = 87 characters. ceil(87 / 4) = ceil(21.75) = 22 tokens.
+1. Fixed text outside the loop is 58 characters before the loop and 30 after
+   it, so 58 + 30 = 88 characters. ceil(88 / 4) = 22 tokens.
 2. Fixed text inside the loop is `"\nTicket: "` (9 characters) and `"\n"`
    (1 character), so 9 + 1 = 10 characters per item. ceil(10 / 4) = ceil(2.5)
    = 3 tokens per item, which gives 3k tokens for k items.
@@ -180,15 +186,13 @@ python asymptote.py examples/prompts --prompts          # human-readable report
 python asymptote.py examples/prompts --prompts --json   # machine-readable JSON
 ```
 
-The output below was traced by hand from `prompt_complexity.py` and has not yet
-been captured from a run. Run the command yourself to confirm it. Path separators
-follow your operating system.
+This is real output. Path separators follow your operating system.
 
-```
+```text
 ==============================================================================
   ASYMPTOTE - PROMPT COMPLEXITY REPORT
 ==============================================================================
-Token counts are estimates. estimate: ceil(characters / 4) for fixed text; not a model tokenizer.
+Token counts are estimates: ceil(characters / 4) for fixed text; not a model tokenizer.
 
  examples/prompts/batch.yaml:2 (key 'template')
     variables   : items
@@ -207,7 +211,7 @@ Token counts are estimates. estimate: ceil(characters / 4) for fixed text; not a
     why     : drop constant factors and dominated terms -> O(n)
     why     : calls = 1*k -> O(k)
     why     : total tokens = calls x tokens -> O(k*n)
-    evidence: for loop xk at line 12
+    evidence: for loop repeats line 12 k times
     evidence: 1 model call site(s) take this prompt
 
  examples/prompts/summarize.prompt:1 (whole file)
@@ -225,14 +229,16 @@ Found 3 prompt(s). '~' marks low-confidence estimates.
 ```
 
 A `~` before a path marks a low-confidence estimate, below 60%. The JSON output
-has the same fields, plus `token_method`, as a list under `prompts`.
+has the same fields as a list under `prompts`, plus `token_method` and `errors`.
 
 ### Limits
 
 - Token counts are estimates (`ceil(characters / 4)`). They are not model
   tokenizer output, so real counts will differ.
-- Output length, chat history, context truncation and the context window are
-  not modeled.
+- Output length, context truncation and the context window are not modeled.
+- Chat history is not modeled, but it is flagged. When a loop adds to a text or list and
+  sends all of it each time, total tokens can grow with `k^2`. The report says so and
+  drops to 50% confidence or lower.
 - Prompts built piece by piece at run time are only partly read. Growth from a
   prompt that is extended with `+=` after creation is not counted, and Asymptote
   reports that as an unknown.
@@ -245,20 +251,20 @@ has the same fields, plus `token_method`, as a list under `prompts`.
   not followed.
 - The standard library has no YAML parser, so YAML is read line by line.
   Multi-line quoted or plain values are only partly read.
-- `{name}` or `$name` in ordinary prose can be mistaken for a placeholder.
+- Model calls are recognized by name, so a client with an unusual name can be missed.
 - Retry limits (`r`) and recursion depth (`d`) stay symbolic. Asymptote does not
   know their values.
 - Confidence drops by 0.1 for each unknown, to a minimum of 0.2.
 
-### Why this lives in asymptote
+### Related work
 
-No web search was done for this section. The repository, `requirements.txt`,
-`mcp/requirements.txt` and `requirements-dev.txt` reference no prompt complexity
-tool, and no token-cost tool. Building the feature here fits the project. It uses
-the same AST approach, confidence score, evidence and unknowns as the code
-analysis, and it adds no dependency. An exact model tokenizer would add a
-dependency and tie the count to one model, so this section uses the character
-estimate instead.
+The idea of Big O for tokens is not new. Sypherd et al. describe it as Big-O_tok in
+[Incorporating Token Usage into Prompting Strategy Evaluation](https://arxiv.org/abs/2505.14880)
+(2025), as a way to compare prompting strategies. Asymptote applies the same idea to
+the prompt files and Python code in a project, and adds the number of model calls.
+
+It lives here because it uses the same AST approach, confidence score, evidence and
+unknowns as the code analysis, and adds no dependency.
 
 ## Known limits (stated, not hidden)
 

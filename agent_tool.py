@@ -111,18 +111,20 @@ def run_prompt_tool(path: str | None = None) -> dict[str, Any]:
         return {"ok": False, "error": f"Path not found: {path}"}
 
     try:
-        reports = prompt_complexity.analyze_prompts(path)
+        scan = prompt_complexity.scan_prompts(path)
     except (OSError, ValueError) as exc:
         return {"ok": False, "error": str(exc)}
 
     return {
         "ok": True,
         "summary": {
-            "prompts_found": len(reports),
-            "low_confidence": sum(1 for r in reports if r.confidence < 0.6),
+            "prompts_found": len(scan.prompts),
+            "low_confidence": sum(1 for r in scan.prompts if r.confidence < 0.6),
+            "files_not_read": len(scan.errors),
         },
         "token_method": prompt_complexity.TOKEN_METHOD,
-        "prompts": [r.as_dict() for r in reports],
+        "prompts": [r.as_dict() for r in scan.prompts],
+        "errors": scan.errors,
         "disclaimer": (
             "Static heuristic estimate. Token counts are estimates, "
             "not model tokenizer output."

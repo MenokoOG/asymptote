@@ -172,25 +172,18 @@ with `run_prompt_tool`:
 from agent_tool import ASYMPTOTE_PROMPT_TOOL, run_prompt_tool   # repo root on sys.path
 
 result = run_prompt_tool(path="/absolute/path/to/prompts")
-# {"ok": True, "summary": {...}, "token_method": "...", "prompts": [...], "disclaimer": "..."}
+# {"ok": True, "summary": {...}, "token_method": "...", "prompts": [...], "errors": [...], "disclaimer": "..."}
 ```
 
 ---
 
 ## Contract summary
 
-| | |
-|---|---|
-| Tool name | `analyze_complexity` |
-| Args | `code` (string) **or** `path` (string), exactly one |
-| Returns | `{ ok, summary, results, disclaimer }` |
-| Deps | engine: none · server: `mcp` |
-
-| | |
-|---|---|
-| Tool name | `analyze_prompt_complexity` |
-| Args | `path` (string), a prompt file or a folder |
-| Returns | `{ ok, summary, token_method, prompts, disclaimer }` |
-| Deps | engine: none · server: `mcp` |
+| | Code | Prompts |
+|---|---|---|
+| Tool name | `analyze_complexity` | `analyze_prompt_complexity` |
+| Args | `code` (string) **or** `path` (string), exactly one | `path` (string), a prompt file or a folder |
+| Returns | `{ ok, summary, results, disclaimer }` | `{ ok, summary, token_method, prompts, errors, disclaimer }` |
+| Deps | engine: none · server: `mcp` | engine: none · server: `mcp` |
 
 *LAHA: Love All Humans Always.*

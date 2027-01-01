@@ -383,7 +383,7 @@ def main(argv: list | None = None) -> int:
     if prompts:
         import prompt_complexity
 
-        found = prompt_complexity.analyze_prompts(target)
+        found = prompt_complexity.scan_prompts(target)
         render = prompt_complexity.to_json if as_json else prompt_complexity.format_text
         print(render(found))
         return 0

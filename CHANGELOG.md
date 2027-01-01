@@ -8,30 +8,19 @@ This project adheres to [Semantic Versioning](https://semver.org/).
 ### Added
 - GitHub Actions CI (ruff, mypy, pytest).
 - `.gitattributes` enforcing LF line endings.
+- Prompt Big O: `python asymptote.py <path> --prompts` estimates how the tokens and
+  model calls of each prompt grow with its inputs. It reads prompt files and Python
+  source (`prompt_complexity.py`). Token counts are estimates.
+- A warning when a loop keeps adding to the text it sends, such as chat history.
+- `run_prompt_tool()` and `ASYMPTOTE_PROMPT_TOOL` in `agent_tool.py`, and the MCP tool
+  `analyze_prompt_complexity(path)`. The existing tools are unchanged.
+- Sample prompts in `examples/prompts/`.
 
 ### Changed
+- Pinned `mcp` below 2. Version 2 renamed the class that `mcp/server.py` uses, so new installs failed.
 - Removed brand and em dash text from the README, LICENSE, docstrings and comments.
 - Fixed lint and type findings (nested ifs, optional types, an unused `_qualname` attribute). No behavior change.
 - Stopped tracking `.github/instructions/`. It stays local.
-
-## [0.2.0] - 2026-12-31
-### Added
-- Prompt Big O (`prompt_complexity.py`, run with `python asymptote.py <path> --prompts`).
-  It estimates, for each prompt found, the token growth of one rendered prompt,
-  the model-call growth per run, and the total token growth, over named input
-  variables. Prompt files (`.prompt`, `.md`, `.txt`, YAML, JSON) and prompt strings
-  in Python source are read. Token counts are estimates: `ceil(characters / 4)`
-  for fixed text, not a model tokenizer.
-- Agent-tool entry point `run_prompt_tool()` and the `ASYMPTOTE_PROMPT_TOOL`
-  schema in `agent_tool.py`. The existing `ASYMPTOTE_TOOL` and `run_tool()` are unchanged.
-- MCP tool `analyze_prompt_complexity(path)` in `mcp/server.py`, documented in `mcp/README.md`.
-- Sample prompts in `examples/prompts/`, with tests in `tests/test_prompt_complexity.py`
-  and `tests/test_agent_tool_prompts.py`.
-- README section "Prompt Big O" with the definition, the estimate method, detection rules,
-  a worked example and limits.
-
-### Changed
-- The `asymptote.py` usage line lists `--prompts`. Code analysis behaves as before.
 
 ## [0.1.0] - 2026-07-24
 ### Added
@@ -46,5 +35,4 @@ This project adheres to [Semantic Versioning](https://semver.org/).
 - Test suite (`tests/`) + GitHub Actions CI (pyflakes + pytest, py3.10/3.12).
 - Reference examples with known complexities (`examples/sample.py`).
 
-[0.2.0]: https://example.com/asymptote/releases/tag/v0.2.0
 [0.1.0]: https://example.com/asymptote/releases/tag/v0.1.0
